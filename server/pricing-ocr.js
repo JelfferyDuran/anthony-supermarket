@@ -17,6 +17,12 @@
 //   3. Gemini Flash directly via GEMINI_API_KEY — the owner's 2026-08-19 choice.
 //      Reads images and PDFs and returns structured JSON with nothing extra to
 //      deploy. Used when PaddleOCR is unreachable and no webhook is configured.
+//   4. OCR.space via OCR_SPACE_API_KEY — free tier (25,000 requests/day, no
+//      card), added 2026-12-07 so a deployment can read invoices without
+//      Google. Returns raw text plus word boxes, which the coordinate parser
+//      below turns into the invoice schema the same way it does for PaddleOCR.
+//      Sits ahead of Gemini in the chain: when both keys are set, OCR.space
+//      is tried first and Gemini stays as the fallback.
 //
 // Nothing here approves anything. Every extracted line lands in `needs_review`
 // and a manager resolves it against the source scan. That boundary is the whole
@@ -27,8 +33,11 @@
 // improve their products. Invoices are internal business documents. If that
 // becomes unacceptable, the paid tier carries no training use — or switch to the
 // local PaddleOCR provider, which sends nothing outside the store.
+// OCR.space's free tier likewise processes invoice images on their servers;
+// their paid plans and the local PaddleOCR provider keep everything in-house.
 
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
+const OCR_SPACE_ENDPOINT = 'https://api.ocr.space/parse/image';
 const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const REQUEST_TIMEOUT_MS = 180000;
 
@@ -125,6 +134,12 @@ function isGeminiConfigured() {
   return Boolean(process.env.GEMINI_API_KEY);
 }
 
+// OCR.space is opt-in like PaddleOCR: an unset key means "not chosen".
+// A set key (including the documented demo key) means the operator chose it.
+function isOcrSpaceConfigured() {
+  return Boolean(process.env.OCR_SPACE_API_KEY);
+}
+
 function isWebhookConfigured() {
   return Boolean(process.env.PRICING_OCR_WEBHOOK_URL);
 }
@@ -146,12 +161,13 @@ function isPaddleConfigured() {
 }
 
 function isConfigured() {
-  return isPaddleConfigured() || isWebhookConfigured() || isGeminiConfigured();
+  return isPaddleConfigured() || isWebhookConfigured() || isOcrSpaceConfigured() || isGeminiConfigured();
 }
 
 function activeProvider() {
   if (isPaddleConfigured()) return 'paddle';
   if (isWebhookConfigured()) return 'webhook';
+  if (isOcrSpaceConfigured()) return 'ocrspace';
   if (isGeminiConfigured()) return 'gemini';
   return null;
 }
@@ -257,6 +273,94 @@ async function extractWithWebhook(file, fields, fetchImpl) {
   return normalize(await response.json(), 'webhook', process.env.PRICING_OCR_WEBHOOK_URL);
 }
 
+// ─── OCR.space provider ───────────────────────────────────────────────────
+// Free tier, no Google involved. POSTs the scan as multipart form data and
+// gets back raw text plus word boxes (isOverlayRequired). The word boxes feed
+// the same coordinate parser PaddleOCR uses, so an OCR.space read lands in the
+// invoice schema with the same review guarantees: nothing is approved here.
+async function extractWithOcrSpace(file, fields, fetchImpl) {
+  const body = new FormData();
+  body.append('apikey', process.env.OCR_SPACE_API_KEY);
+  body.append('language', 'eng');
+  body.append('isOverlayRequired', 'true');
+  body.append('scale', 'true');
+  body.append('OCREngine', '2');
+  body.append('detectOrientation', 'true');
+  body.append('file', new Blob([file.buffer], { type: file.mimetype }), file.originalname || 'invoice');
+
+  const response = await fetchImpl(OCR_SPACE_ENDPOINT, {
+    method: 'POST',
+    body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (!response.ok) throw new Error(`OCR.space returned HTTP ${response.status}`);
+  let payload;
+  try { payload = await response.json(); } catch (_) { throw new Error('OCR.space returned a non-JSON response'); }
+  if (payload && payload.IsErroredOnProcessing) {
+    throw new Error(`OCR.space error: ${payload.ErrorMessage || 'processing failed'}`);
+  }
+  const parsed = payload && Array.isArray(payload.ParsedResults) ? payload.ParsedResults[0] : null;
+  if (!parsed) throw new Error('OCR.space returned no parsed result');
+
+  // Word boxes (left/top/width/height) become the [x1,y1][x2,y1][x2,y2][x1,y2]
+  // quads the coordinate parser expects. A word with no usable box is skipped
+  // rather than guessed into a row.
+  const words = parsed.TextOverlay && Array.isArray(parsed.TextOverlay.Words) ? parsed.TextOverlay.Words : [];
+  const lines = [];
+  for (const w of words) {
+    const left = Number(w.Left), top = Number(w.Top);
+    const width = Number(w.Width), height = Number(w.Height);
+    const text = String(w.WordText == null ? '' : w.WordText).trim();
+    if (!text || !Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(width) || !Number.isFinite(height)) continue;
+    lines.push({ text, score: 1, box: [[left, top], [left + width, top], [left + width, top + height], [left, top + height]] });
+  }
+  // No overlay (older responses, or the engine declined): fall back to the raw
+  // text, one synthetic row per line, so the generic parser still gets a shot.
+  const fullText = String(parsed.ParsedText || '');
+  if (!lines.length) {
+    if (!fullText.trim()) throw new Error('OCR.space returned no text');
+    fullText.split(/\r?\n/).forEach((text, i) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const y = i * 20;
+      lines.push({ text: clean, score: 1, box: [[0, y], [1000, y], [1000, y + 12], [0, y + 12]] });
+    });
+  }
+  if (!lines.length) throw new Error('OCR.space returned no text lines');
+
+  const cols = paddleFindColumns(lines);
+  let items;
+  if (cols) {
+    const headerY = Math.min(...lines
+      .filter(l => PADDLE_HEADER_KEYS[l.text.replace(/\s+/g, ' ').trim().toLowerCase()])
+      .map(l => boxCy(l.box)));
+    items = paddleItemRows(lines, headerY)
+      .map((row, i) => paddleRowToItem(row, cols, i, 'OCR.space'))
+      .filter(Boolean);
+  } else {
+    items = paddleGenericItems(lines, 'OCR.space');
+  }
+
+  const invoiceNumber = fields.invoice_number
+    || (() => {
+      const m = /#?\s*([A-Z]{2,4}[- ]?\d{5,}|INV[A-Z0-9-]+)/i.exec(fullText);
+      return m ? m[1] : '';
+    })();
+  const subtotal = Math.round(items.reduce((s, i) => s + i.total, 0) * 100) / 100;
+
+  return {
+    invoice: {
+      vendor_name: str(fields.vendor_name),
+      invoice_number: str(invoiceNumber),
+      invoice_date: str(fields.invoice_date),
+      subtotal
+    },
+    items,
+    _provider: 'ocrspace',
+    _model: 'ocrspace-engine2'
+  };
+}
+
 // ─── PaddleOCR raw-line → invoice parser ─────────────────────────────
 // Port of scripts/parse-invoice-items.py's self-calibrating approach:
 // find the header row, derive column x-centers from it, group OCR cells into
@@ -316,7 +420,7 @@ function paddleCellFor(row, colX, centers) {
   return best ? (best.text.trim() || null) : null;
 }
 
-function paddleRowToItem(row, cols, index) {
+function paddleRowToItem(row, cols, index, label = 'PaddleOCR local') {
   // Per-row drift calibration: photos skew, so columns drift with y. Every
   // Triunfo-style item row prints 'CASE' in the Case/Unit column — anchor on it.
   let drift = 0;
@@ -389,14 +493,14 @@ function paddleRowToItem(row, cols, index) {
     units: units || 0,
     total: qty != null && price != null ? Math.round(qty * price * 100) / 100 : (price || 0),
     confidence: Math.min(...row.cells.map(c => Number.isFinite(c.score) ? c.score : 0)),
-    review_reason: missing.length ? `PaddleOCR local — verify ${missing.join(', ')}` : undefined
+    review_reason: missing.length ? `${label} — verify ${missing.join(', ')}` : undefined
   };
 }
 
 // Generic fallback for invoices without a Triunfo-style header: group lines
 // into rows, then classify cells by content (longest text = description,
 // rightmost 2-decimal number = total, 8+ digits = UPC, "NxM" = pack size).
-function paddleGenericItems(lines) {
+function paddleGenericItems(lines, label = 'PaddleOCR local') {
   const rows = [];
   for (const l of lines.sort((a, b) => boxCy(a.box) - boxCy(b.box))) {
     let placed = false;
@@ -429,7 +533,7 @@ function paddleGenericItems(lines) {
       items.push({
         line_number: index + 1, vendor_sku: '', upc: '', description: name, department: '',
         cases: 0, units: 0, total: 0, confidence,
-        review_reason: 'PaddleOCR local — no dollar total found, needs manual entry'
+        review_reason: `${label} — no dollar total found, needs manual entry`
       });
       return;
     }
@@ -440,7 +544,7 @@ function paddleGenericItems(lines) {
     items.push({
       line_number: index + 1, vendor_sku: '', upc: String(upcText || '').replace(/\D/g, ''),
       description: name, department: '', cases: 0, units, total, confidence,
-      review_reason: 'PaddleOCR local — generic layout, verify qty/pack'
+      review_reason: `${label} — generic layout, verify qty/pack`
     });
   });
   return items;
@@ -552,6 +656,7 @@ async function extractInvoice(file, fields = {}, { fetch: fetchImpl = globalThis
   const chain = [];
   if (isPaddleConfigured()) chain.push(['paddle', extractWithPaddle]);
   if (isWebhookConfigured()) chain.push(['webhook', extractWithWebhook]);
+  if (isOcrSpaceConfigured()) chain.push(['ocrspace', extractWithOcrSpace]);
   if (isGeminiConfigured()) chain.push(['gemini', extractWithGemini]);
 
   if (!chain.length) {
@@ -601,6 +706,7 @@ module.exports = {
   extractInvoice,
   isConfigured,
   isGeminiConfigured,
+  isOcrSpaceConfigured,
   isPaddleConfigured,
   isWebhookConfigured,
   normalize,

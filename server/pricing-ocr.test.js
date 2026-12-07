@@ -7,7 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const ENV_KEYS = ['GEMINI_API_KEY', 'GEMINI_MODEL', 'PRICING_OCR_WEBHOOK_URL', 'PRICING_OCR_WEBHOOK_TOKEN', 'PRICING_PADDLE_URL'];
+const ENV_KEYS = ['GEMINI_API_KEY', 'GEMINI_MODEL', 'OCR_SPACE_API_KEY', 'PRICING_OCR_WEBHOOK_URL', 'PRICING_OCR_WEBHOOK_TOKEN', 'PRICING_PADDLE_URL'];
 
 // Loads the adapter under a specific environment and restores it afterwards.
 // Awaits the body before restoring: an async test would otherwise run against a
@@ -199,7 +199,7 @@ test('normalizes a well-formed extraction', () => withEnv({ GEMINI_API_KEY: 'k' 
   assert.equal(result.items[0].upc, '0744710005 00'.replace(/\s/g, ''), 'UPC separators stripped, zeros kept');
   assert.equal(result.items[0].cases, 2);
   assert.equal(result._provider, 'gemini');
-  assert.equal(result._model, 'gemini-2.5-flash');
+  assert.equal(result._model, 'gemini-3.8-flash');
 }));
 
 test("carries the model's own uncertainty note onto the line for the reviewer", () => withEnv({ GEMINI_API_KEY: 'k' }, async ocr => {
@@ -266,3 +266,66 @@ test('the webhook fallback posts multipart and honours its bearer token', () => 
     assert.equal(result.invoice.subtotal, 10);
   }
 ));
+
+// ── OCR.space (free tier, no Google) ─────────────────────────────────────────
+
+function ocrSpaceWord(text, x, y, w) {
+  return { WordText: text, Left: x, Top: y, Width: w, Height: 12 };
+}
+
+function ocrSpaceReply() {
+  return async (url, options) => {
+    assert.equal(url, 'https://api.ocr.space/parse/image');
+    assert.equal(options.body.get('apikey'), 'test-key');
+    assert.equal(options.body.get('OCREngine'), '2');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ParsedResults: [{
+          ParsedText: 'INV-12345\nPEPSI 12 24.00\nCOCA 6 18.50\nTOTAL 42.50',
+          TextOverlay: {
+            Words: [
+              ocrSpaceWord('PEPSI', 100, 100, 50), ocrSpaceWord('12', 400, 100, 20), ocrSpaceWord('24.00', 700, 100, 50),
+              ocrSpaceWord('COCA', 100, 140, 40), ocrSpaceWord('6', 400, 140, 20), ocrSpaceWord('18.50', 700, 140, 50),
+              ocrSpaceWord('TOTAL', 100, 180, 50), ocrSpaceWord('42.50', 700, 180, 50)
+            ]
+          }
+        }],
+        OCRExitCode: 1,
+        IsErroredOnProcessing: false
+      })
+    };
+  };
+}
+
+test('an OCR.space key alone is enough to be configured', () => withEnv({ OCR_SPACE_API_KEY: 'test-key' }, ocr => {
+  assert.equal(ocr.isConfigured(), true);
+  assert.equal(ocr.activeProvider(), 'ocrspace');
+}));
+
+test('OCR.space wins over Gemini when both are set', () => withEnv({ GEMINI_API_KEY: 'k', OCR_SPACE_API_KEY: 'test-key' }, ocr => {
+  assert.equal(ocr.activeProvider(), 'ocrspace');
+}));
+
+test('OCR.space reads word boxes into invoice lines', () => withEnv({ OCR_SPACE_API_KEY: 'test-key' }, async ocr => {
+  const result = await ocr.extractInvoice(FILE, {}, { fetch: ocrSpaceReply() });
+  assert.equal(result._provider, 'ocrspace');
+  assert.equal(result._model, 'ocrspace-engine2');
+  assert.equal(result.invoice.invoice_number, 'INV-12345');
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0].description, 'PEPSI');
+  assert.equal(result.items[0].total, 24);
+  assert.equal(result.items[1].description, 'COCA');
+  assert.equal(result.items[1].total, 18.5);
+  assert.equal(result.invoice.subtotal, 42.5);
+}));
+
+test('OCR.space processing errors surface plainly', () => withEnv({ OCR_SPACE_API_KEY: 'test-key' }, async ocr => {
+  const failing = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ParsedResults: [], OCRExitCode: 0, IsErroredOnProcessing: true, ErrorMessage: 'File is too large' })
+  });
+  await assert.rejects(() => ocr.extractInvoice(FILE, {}, { fetch: failing }), /OCR.space error: File is too large/);
+}));
