@@ -28,19 +28,23 @@ INBOX = os.path.join(BASE, "inbox")
 DATA = os.path.join(BASE, "data")
 REPORTS = os.path.join(BASE, "reports")
 HISTORY = os.path.join(DATA, "daily_history.json")
+DEMO = os.path.join(BASE, "demo_inbox")
+
 os.makedirs(INBOX, exist_ok=True)
 os.makedirs(DATA, exist_ok=True)
 os.makedirs(REPORTS, exist_ok=True)
+os.makedirs(DEMO, exist_ok=True)
 
 
 # ── Tolerant CSV discovery ────────────────────────────────────────────
-def discover_files(target_date):
+def discover_files(target_date, inbox=None):
     """Find CSVs in inbox/ matching target date (or newest if no date)."""
+    inbox = inbox or INBOX
     candidates = []
-    for f in os.listdir(INBOX):
+    for f in os.listdir(inbox):
         if not f.lower().endswith(".csv"):
             continue
-        path = os.path.join(INBOX, f)
+        path = os.path.join(inbox, f)
         mtime = os.path.getmtime(path)
         # Match by filename date pattern if present: YYYY-MM-DD, YYYYMMDD, etc.
         name_date = None
@@ -376,7 +380,9 @@ def format_brief(daily, target_date, trend):
 
 # ── Demo mode ─────────────────────────────────────────────────────────
 def make_demo_csv(target_date):
-    path = os.path.join(INBOX, f"nrs_sales_{target_date}.csv")
+    # Demo data must NEVER land in the production inbox — the daily cron scans
+    # that directory and would report fake revenue as real (2026-12-17 incident).
+    path = os.path.join(DEMO, f"nrs_sales_{target_date}.csv")
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Date", "Time", "Transaction#", "Item", "Qty", "Price", "Total", "Payment", "Cashier", "Dept", "Void"])
@@ -425,9 +431,9 @@ def main():
         print(f"[demo] generating sample CSV for {target}")
         make_demo_csv(target)
 
-    files = discover_files(target)
+    files = discover_files(target, DEMO if args.demo else None)
     if not files:
-        print(f"No CSV found in {INBOX} for {target} (or none at all).")
+        print(f"No CSV found in {DEMO if args.demo else INBOX} for {target} (or none at all).")
         print("Drop an NRS export here (nrs_sales_YYYY-MM-DD.csv) or run --demo.")
         sys.exit(2)
 
@@ -446,10 +452,17 @@ def main():
                        "voids": result["voids"], "refunds": result["refunds"],
                        "pay_split": result["pay_split"], "flags": [f["type"] for f in result["leak_flags"]],
                        "source": result["source"]}
-    save_history(history)
+    if not args.demo:
+        # Demo runs must not poison real trend history or overwrite a real report.
+        save_history(history)
 
     trend = trend_comment(result, history, target)
     brief = format_brief(result, target, trend)
+
+    if args.demo:
+        print(brief)
+        print("\n[demo] not stored — no history write, no report file")
+        return
 
     # Save report
     report_path = os.path.join(REPORTS, f"{target}.md")
