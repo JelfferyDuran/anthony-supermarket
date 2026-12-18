@@ -28,7 +28,7 @@ INBOX = os.path.join(BASE, "inbox")
 DATA = os.path.join(BASE, "data")
 REPORTS = os.path.join(BASE, "reports")
 HISTORY = os.path.join(DATA, "daily_history.json")
-DEMO = os.path.join(BASE, "demo_inbox")
+DEMO = os.path.join(BASE, "fixtures")   # demo only — never the production inbox
 
 os.makedirs(INBOX, exist_ok=True)
 os.makedirs(DATA, exist_ok=True)
@@ -403,20 +403,40 @@ def make_demo_csv(target_date):
                 qty = random.randint(1, 3)
                 total = round(price * qty, 2)
                 w.writerow([target_date, f"{random.randint(9,20):02d}:{random.randint(0,59):02d}", txn,
-                            name, qty, price, total, pay, cashier, "GROCERY", ""])
+                            "DEMO " + name, qty, price, total, pay, cashier, "GROCERY", ""])
         # inject some voids + refunds
         for _ in range(14):
             txn += 1
             name, price, _ = random.choice(items)
-            w.writerow([target_date, "12:00", txn, name, 1, price, -price, "CASH", "Juan", "GROCERY", "Y"])
+            w.writerow([target_date, "12:00", txn, "DEMO " + name, 1, price, -price, "CASH", "Juan", "GROCERY", "Y"])
         for _ in range(6):
             txn += 1
             name, price, _ = random.choice(items)
-            w.writerow([target_date, "14:00", txn, name, 1, price, -price, "CARD", "Maria", "GROCERY", ""])
+            w.writerow([target_date, "14:00", txn, "DEMO " + name, 1, price, -price, "CARD", "Maria", "GROCERY", ""])
         for _ in range(7):
             txn += 1
-            w.writerow([target_date, "16:00", txn, "NO SALE", "", "", "", "CASH", "Carlos", "", ""])
+            w.writerow([target_date, "16:00", txn, "DEMO NO SALE", "", "", "", "CASH", "Carlos", "", ""])
     return path
+
+
+def is_demo_file(path):
+    """True when a CSV carries the synthetic demo marker (item names prefixed 'DEMO ').
+
+    Every row make_demo_csv() writes is marked, so the marker survives someone
+    copying a fixture into nrs/inbox by hand — the 2026-12-17 failure mode.
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            for i, row in enumerate(csv.DictReader(f)):
+                if i > 200:
+                    break
+                for k in ("Item", "Name"):
+                    v = (row.get(k) or "").strip()
+                    if v.upper().startswith("DEMO "):
+                        return True
+    except Exception:
+        return False
+    return False
 
 
 def main():
@@ -439,11 +459,19 @@ def main():
 
     history = load_history()
     result = None
+    refused = 0
     for f in files:
+        if not args.demo and is_demo_file(f):
+            print(f"\u26d4 REFUSED {os.path.basename(f)}: synthetic demo data "
+                  f"(item names prefixed 'DEMO ') \u2014 not real sales. No report written.")
+            refused += 1
+            continue
         r = analyze(f)
         if r:
             result = r
             break
+    if refused and not result:
+        sys.exit(3)
     if not result:
         print(f"Could not parse any CSV for {target}.")
         sys.exit(1)
