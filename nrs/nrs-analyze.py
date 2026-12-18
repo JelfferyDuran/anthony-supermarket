@@ -52,6 +52,8 @@ def discover_files(target_date):
     if target_date:
         exact = [c for c in candidates if c[2] == target_date]
         if exact:
+            # Prefer sales exports over same-date inventory snapshots.
+            exact.sort(key=lambda c: ("sales" not in c[3].lower(), c[3].lower()))
             return [c[0] for c in exact]
         # Fall back to any file modified on that date
         td = datetime.strptime(target_date, "%Y-%m-%d")
@@ -116,10 +118,12 @@ def analyze(path):
 
     c_date = find_col(header, "date", "fecha", "day")
     c_time = find_col(header, "time", "hora")
-    c_item = find_col(header, "item", "product", "producto", "desc", "description", "plu", "upc", "sku")
-    c_qty = find_col(header, "qty", "quantity", "cantidad", "units")
+    # NRS item-summary exports use one row per product, not per transaction.
+    item_summary = "total qty" in header and "total amount" in header and "name" in header
+    c_item = header.index("name") if item_summary else find_col(header, "item", "product", "producto", "desc", "description", "plu", "upc", "sku", "name")
+    c_qty = header.index("total qty") if item_summary else find_col(header, "qty", "quantity", "cantidad", "units")
     c_price = find_col(header, "price", "precio", "unit price", "rate")
-    c_total = find_col(header, "total", "amount", "monto", "sales", "ext", "line total")
+    c_total = header.index("total amount") if item_summary else find_col(header, "total", "amount", "monto", "sales", "ext", "line total")
     c_pay = find_col(header, "payment", "pay", "tender", "type", "method", "forma")
     c_void = find_col(header, "void", "anul", "cancel")
     c_refund = find_col(header, "refund", "return", "devol")
@@ -127,6 +131,7 @@ def analyze(path):
     c_cashier = find_col(header, "cashier", "employee", "user", "operator", "clerk", "vendedor")
     c_dept = find_col(header, "dept", "department", "departamento", "category", "grupo")
     c_cost = find_col(header, "cost", "costo")
+    leak_checks_available = any(c is not None for c in (c_pay, c_void, c_refund, c_discount))
 
     # Aggregate
     gross = 0.0
@@ -192,8 +197,9 @@ def analyze(path):
                 pay = p.split()[0]
             else:
                 pay = p.split()[0] if p else "OTHER"
-        pay_split[pay] += line_total
-        pay_count[pay] += 1
+        if not item_summary:
+            pay_split[pay] += line_total
+            pay_count[pay] += 1
 
         gross += line_total
         net += line_total  # net tracked after voids/refunds excluded
@@ -227,7 +233,8 @@ def analyze(path):
 
         rows_used += 1
 
-    txn_count = len(txns) if txns else int(sum(pay_count.values()) or rows_used)
+    txn_count = 0 if item_summary else (len(txns) if txns else int(sum(pay_count.values()) or rows_used))
+    total_units = sum(v["qty"] for v in items.values())
     avg_ticket = (net / txn_count) if txn_count else 0.0
 
     # Leak indicators
@@ -270,6 +277,9 @@ def analyze(path):
         "gross": round(gross, 2),
         "net": round(net, 2),
         "txn_count": txn_count,
+        "units": round(total_units, 2),
+        "item_summary": item_summary,
+        "leak_checks_available": leak_checks_available,
         "avg_ticket": round(avg_ticket, 2),
         "pay_split": {k: round(v, 2) for k, v in pay_split.items()},
         "pay_count": dict(pay_count),
@@ -310,6 +320,8 @@ def save_history(history):
 
 def trend_comment(daily, history, target_date):
     """Compare today vs previous 7-day average; flag anomalies."""
+    if daily.get("item_summary"):
+        return "Trend comparison N/A — item summary only (not comparable to transaction history)."
     keys = sorted(history.keys())
     past = [history[k]["net"] for k in keys if k < target_date and history[k].get("net")]
     if not past:
@@ -331,7 +343,10 @@ def format_brief(daily, target_date, trend):
     lines.append(f"🛒 *Anthony's — NRS Sales {target_date}*")
     lines.append("")
     lines.append(f"*Net Sales:* ${daily['net']:,.2f}")
-    lines.append(f"*Transactions:* {daily['txn_count']} · *Avg Ticket:* ${daily['avg_ticket']:,.2f}")
+    if daily["item_summary"]:
+        lines.append(f"*Units Sold:* {daily['units']:,.0f}")
+    else:
+        lines.append(f"*Transactions:* {daily['txn_count']} · *Avg Ticket:* ${daily['avg_ticket']:,.2f}")
     if daily["pay_split"]:
         ps = " · ".join(f"{k}: ${v:,.0f}" for k, v in sorted(daily["pay_split"].items(), key=lambda kv: -kv[1]))
         lines.append(f"*Payments:* {ps}")
@@ -342,6 +357,8 @@ def format_brief(daily, target_date, trend):
             icon = "🚨" if f["alert"] else "✅"
             amt = f" ${f['amount']:,.2f}" if f["amount"] else ""
             lines.append(f"{icon} {f['label']}: {f['count']}x{amt} ({f['rate_pct']}%)")
+    elif not daily.get("leak_checks_available", True):
+        lines.append("*Leak Checks:* N/A — item summary only (no void/refund/payment detail)")
     else:
         lines.append("*Leak Checks:* ✅ No flags (voids/refunds/discounts under thresholds)")
     lines.append("")
