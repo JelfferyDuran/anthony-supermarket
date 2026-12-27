@@ -70,3 +70,6 @@ supabase/.temp/
 Thumbs.db
 yarn-debug.log*
 yarn-error.log*
+
+# Demo/practice sales files must never be treated as real revenue (2026-12-17 incident)
+nrs/fixtures/

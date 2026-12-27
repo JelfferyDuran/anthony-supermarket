@@ -28,19 +28,23 @@ INBOX = os.path.join(BASE, "inbox")
 DATA = os.path.join(BASE, "data")
 REPORTS = os.path.join(BASE, "reports")
 HISTORY = os.path.join(DATA, "daily_history.json")
+DEMO = os.path.join(BASE, "fixtures")   # demo only — never the production inbox
+
 os.makedirs(INBOX, exist_ok=True)
 os.makedirs(DATA, exist_ok=True)
 os.makedirs(REPORTS, exist_ok=True)
+os.makedirs(DEMO, exist_ok=True)
 
 
 # ── Tolerant CSV discovery ────────────────────────────────────────────
-def discover_files(target_date):
+def discover_files(target_date, inbox=None):
     """Find CSVs in inbox/ matching target date (or newest if no date)."""
+    inbox = inbox or INBOX
     candidates = []
-    for f in os.listdir(INBOX):
+    for f in os.listdir(inbox):
         if not f.lower().endswith(".csv"):
             continue
-        path = os.path.join(INBOX, f)
+        path = os.path.join(inbox, f)
         mtime = os.path.getmtime(path)
         # Match by filename date pattern if present: YYYY-MM-DD, YYYYMMDD, etc.
         name_date = None
@@ -52,6 +56,8 @@ def discover_files(target_date):
     if target_date:
         exact = [c for c in candidates if c[2] == target_date]
         if exact:
+            # Prefer sales exports over same-date inventory snapshots.
+            exact.sort(key=lambda c: ("sales" not in c[3].lower(), c[3].lower()))
             return [c[0] for c in exact]
         # Fall back to any file modified on that date
         td = datetime.strptime(target_date, "%Y-%m-%d")
@@ -116,10 +122,12 @@ def analyze(path):
 
     c_date = find_col(header, "date", "fecha", "day")
     c_time = find_col(header, "time", "hora")
-    c_item = find_col(header, "item", "product", "producto", "desc", "description", "plu", "upc", "sku")
-    c_qty = find_col(header, "qty", "quantity", "cantidad", "units")
+    # NRS item-summary exports use one row per product, not per transaction.
+    item_summary = "total qty" in header and "total amount" in header and "name" in header
+    c_item = header.index("name") if item_summary else find_col(header, "item", "product", "producto", "desc", "description", "plu", "upc", "sku", "name")
+    c_qty = header.index("total qty") if item_summary else find_col(header, "qty", "quantity", "cantidad", "units")
     c_price = find_col(header, "price", "precio", "unit price", "rate")
-    c_total = find_col(header, "total", "amount", "monto", "sales", "ext", "line total")
+    c_total = header.index("total amount") if item_summary else find_col(header, "total", "amount", "monto", "sales", "ext", "line total")
     c_pay = find_col(header, "payment", "pay", "tender", "type", "method", "forma")
     c_void = find_col(header, "void", "anul", "cancel")
     c_refund = find_col(header, "refund", "return", "devol")
@@ -127,6 +135,7 @@ def analyze(path):
     c_cashier = find_col(header, "cashier", "employee", "user", "operator", "clerk", "vendedor")
     c_dept = find_col(header, "dept", "department", "departamento", "category", "grupo")
     c_cost = find_col(header, "cost", "costo")
+    leak_checks_available = any(c is not None for c in (c_pay, c_void, c_refund, c_discount))
 
     # Aggregate
     gross = 0.0
@@ -192,8 +201,9 @@ def analyze(path):
                 pay = p.split()[0]
             else:
                 pay = p.split()[0] if p else "OTHER"
-        pay_split[pay] += line_total
-        pay_count[pay] += 1
+        if not item_summary:
+            pay_split[pay] += line_total
+            pay_count[pay] += 1
 
         gross += line_total
         net += line_total  # net tracked after voids/refunds excluded
@@ -227,7 +237,8 @@ def analyze(path):
 
         rows_used += 1
 
-    txn_count = len(txns) if txns else int(sum(pay_count.values()) or rows_used)
+    txn_count = 0 if item_summary else (len(txns) if txns else int(sum(pay_count.values()) or rows_used))
+    total_units = sum(v["qty"] for v in items.values())
     avg_ticket = (net / txn_count) if txn_count else 0.0
 
     # Leak indicators
@@ -270,6 +281,9 @@ def analyze(path):
         "gross": round(gross, 2),
         "net": round(net, 2),
         "txn_count": txn_count,
+        "units": round(total_units, 2),
+        "item_summary": item_summary,
+        "leak_checks_available": leak_checks_available,
         "avg_ticket": round(avg_ticket, 2),
         "pay_split": {k: round(v, 2) for k, v in pay_split.items()},
         "pay_count": dict(pay_count),
@@ -310,6 +324,8 @@ def save_history(history):
 
 def trend_comment(daily, history, target_date):
     """Compare today vs previous 7-day average; flag anomalies."""
+    if daily.get("item_summary"):
+        return "Trend comparison N/A — item summary only (not comparable to transaction history)."
     keys = sorted(history.keys())
     past = [history[k]["net"] for k in keys if k < target_date and history[k].get("net")]
     if not past:
@@ -331,7 +347,10 @@ def format_brief(daily, target_date, trend):
     lines.append(f"🛒 *Anthony's — NRS Sales {target_date}*")
     lines.append("")
     lines.append(f"*Net Sales:* ${daily['net']:,.2f}")
-    lines.append(f"*Transactions:* {daily['txn_count']} · *Avg Ticket:* ${daily['avg_ticket']:,.2f}")
+    if daily["item_summary"]:
+        lines.append(f"*Units Sold:* {daily['units']:,.0f}")
+    else:
+        lines.append(f"*Transactions:* {daily['txn_count']} · *Avg Ticket:* ${daily['avg_ticket']:,.2f}")
     if daily["pay_split"]:
         ps = " · ".join(f"{k}: ${v:,.0f}" for k, v in sorted(daily["pay_split"].items(), key=lambda kv: -kv[1]))
         lines.append(f"*Payments:* {ps}")
@@ -342,6 +361,8 @@ def format_brief(daily, target_date, trend):
             icon = "🚨" if f["alert"] else "✅"
             amt = f" ${f['amount']:,.2f}" if f["amount"] else ""
             lines.append(f"{icon} {f['label']}: {f['count']}x{amt} ({f['rate_pct']}%)")
+    elif not daily.get("leak_checks_available", True):
+        lines.append("*Leak Checks:* N/A — item summary only (no void/refund/payment detail)")
     else:
         lines.append("*Leak Checks:* ✅ No flags (voids/refunds/discounts under thresholds)")
     lines.append("")
@@ -359,7 +380,9 @@ def format_brief(daily, target_date, trend):
 
 # ── Demo mode ─────────────────────────────────────────────────────────
 def make_demo_csv(target_date):
-    path = os.path.join(INBOX, f"nrs_sales_{target_date}.csv")
+    # Demo data must NEVER land in the production inbox — the daily cron scans
+    # that directory and would report fake revenue as real (2026-12-17 incident).
+    path = os.path.join(DEMO, f"nrs_sales_{target_date}.csv")
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Date", "Time", "Transaction#", "Item", "Qty", "Price", "Total", "Payment", "Cashier", "Dept", "Void"])
@@ -380,20 +403,40 @@ def make_demo_csv(target_date):
                 qty = random.randint(1, 3)
                 total = round(price * qty, 2)
                 w.writerow([target_date, f"{random.randint(9,20):02d}:{random.randint(0,59):02d}", txn,
-                            name, qty, price, total, pay, cashier, "GROCERY", ""])
+                            "DEMO " + name, qty, price, total, pay, cashier, "GROCERY", ""])
         # inject some voids + refunds
         for _ in range(14):
             txn += 1
             name, price, _ = random.choice(items)
-            w.writerow([target_date, "12:00", txn, name, 1, price, -price, "CASH", "Juan", "GROCERY", "Y"])
+            w.writerow([target_date, "12:00", txn, "DEMO " + name, 1, price, -price, "CASH", "Juan", "GROCERY", "Y"])
         for _ in range(6):
             txn += 1
             name, price, _ = random.choice(items)
-            w.writerow([target_date, "14:00", txn, name, 1, price, -price, "CARD", "Maria", "GROCERY", ""])
+            w.writerow([target_date, "14:00", txn, "DEMO " + name, 1, price, -price, "CARD", "Maria", "GROCERY", ""])
         for _ in range(7):
             txn += 1
-            w.writerow([target_date, "16:00", txn, "NO SALE", "", "", "", "CASH", "Carlos", "", ""])
+            w.writerow([target_date, "16:00", txn, "DEMO NO SALE", "", "", "", "CASH", "Carlos", "", ""])
     return path
+
+
+def is_demo_file(path):
+    """True when a CSV carries the synthetic demo marker (item names prefixed 'DEMO ').
+
+    Every row make_demo_csv() writes is marked, so the marker survives someone
+    copying a fixture into nrs/inbox by hand — the 2026-12-17 failure mode.
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            for i, row in enumerate(csv.DictReader(f)):
+                if i > 200:
+                    break
+                for k in ("Item", "Name"):
+                    v = (row.get(k) or "").strip()
+                    if v.upper().startswith("DEMO "):
+                        return True
+    except Exception:
+        return False
+    return False
 
 
 def main():
@@ -408,19 +451,27 @@ def main():
         print(f"[demo] generating sample CSV for {target}")
         make_demo_csv(target)
 
-    files = discover_files(target)
+    files = discover_files(target, DEMO if args.demo else None)
     if not files:
-        print(f"No CSV found in {INBOX} for {target} (or none at all).")
+        print(f"No CSV found in {DEMO if args.demo else INBOX} for {target} (or none at all).")
         print("Drop an NRS export here (nrs_sales_YYYY-MM-DD.csv) or run --demo.")
         sys.exit(2)
 
     history = load_history()
     result = None
+    refused = 0
     for f in files:
+        if not args.demo and is_demo_file(f):
+            print(f"\u26d4 REFUSED {os.path.basename(f)}: synthetic demo data "
+                  f"(item names prefixed 'DEMO ') \u2014 not real sales. No report written.")
+            refused += 1
+            continue
         r = analyze(f)
         if r:
             result = r
             break
+    if refused and not result:
+        sys.exit(3)
     if not result:
         print(f"Could not parse any CSV for {target}.")
         sys.exit(1)
@@ -429,10 +480,17 @@ def main():
                        "voids": result["voids"], "refunds": result["refunds"],
                        "pay_split": result["pay_split"], "flags": [f["type"] for f in result["leak_flags"]],
                        "source": result["source"]}
-    save_history(history)
+    if not args.demo:
+        # Demo runs must not poison real trend history or overwrite a real report.
+        save_history(history)
 
     trend = trend_comment(result, history, target)
     brief = format_brief(result, target, trend)
+
+    if args.demo:
+        print(brief)
+        print("\n[demo] not stored — no history write, no report file")
+        return
 
     # Save report
     report_path = os.path.join(REPORTS, f"{target}.md")
