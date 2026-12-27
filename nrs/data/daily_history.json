@@ -1,34 +1,32 @@
 {
   "2026-08-10": {
-    "net": 9901.88,
-    "gross": 9901.88,
-    "txns": 333,
-    "voids": 64.1,
+    "net": 4528.22,
+    "gross": 4528.22,
+    "txns": 0,
+    "voids": 0.0,
     "refunds": 0.0,
-    "pay_split": {
-      "CARD": 3323.54,
-      "CASH": 6578.34
-    },
-    "flags": [
-      "voids",
-      "no_sales"
-    ],
+    "pay_split": {},
+    "flags": [],
     "source": "nrs_sales_2026-08-10.csv"
   },
   "2026-08-09": {
-    "net": 9901.88,
-    "gross": 9901.88,
-    "txns": 333,
-    "voids": 64.1,
+    "net": 3787.4,
+    "gross": 3787.4,
+    "txns": 0,
+    "voids": 0.0,
     "refunds": 0.0,
-    "pay_split": {
-      "CARD": 3323.54,
-      "CASH": 6578.34
-    },
-    "flags": [
-      "voids",
-      "no_sales"
-    ],
+    "pay_split": {},
+    "flags": [],
     "source": "nrs_sales_2026-08-09.csv"
+  },
+  "2026-08-18": {
+    "net": 5400.64,
+    "gross": 5400.64,
+    "txns": 0,
+    "voids": 0.0,
+    "refunds": 0.0,
+    "pay_split": {},
+    "flags": [],
+    "source": "nrs_sales_2026-08-18.csv"
   }
 }
